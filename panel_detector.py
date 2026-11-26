@@ -298,6 +298,7 @@ def detect_panels_improved(
         debug_images["grid_panels"] = grid_panels_img.copy()
 
     final_panels = remove_overlapping_panels(drop_union_boxes(all_panels))
+    final_panels = [p for p in final_panels if not is_text_box(img_bgr, p["bbox"])]
     logger.info(f"Pannelli finali dopo rimozione duplicati: {len(final_panels)}")
 
     final_panels = sort_panels(final_panels, img_h, img_w, reading_direction)
@@ -567,6 +568,29 @@ def detect_panels_by_regions(
         and _containment(p["bbox"], q["bbox"]) > 0.9
         for q, _, q_solidity in found)]
     return panels, debug
+
+
+def is_text_box(img_bgr: np.ndarray, bbox: List[int]) -> bool:
+    """True for caption / narration boxes: small, mostly one flat background colour, and most
+    of the dark ink is letter-sized blobs rather than long connected strokes (line art)."""
+    H, W = img_bgr.shape[:2]
+    x, y, w, h = bbox
+    if w * h >= 0.15 * H * W or w <= 0 or h <= 0:
+        return False
+    crop = img_bgr[max(0, y):y + h, max(0, x):x + w]
+    if crop.size == 0:
+        return False
+    q = crop.reshape(-1, 3).astype(np.int32) // 32
+    _, counts = np.unique(q[:, 0] * 64 + q[:, 1] * 8 + q[:, 2], return_counts=True)
+    if counts.max() / len(q) < 0.5:
+        return False
+    dark = (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 100).astype(np.uint8)
+    n, _, st, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    if n <= 1:
+        return False
+    hs, ws, areas = st[1:, cv2.CC_STAT_HEIGHT], st[1:, cv2.CC_STAT_WIDTH], st[1:, cv2.CC_STAT_AREA]
+    letter = (hs >= 0.004 * H) & (hs <= 0.03 * H) & (ws <= 0.03 * H)
+    return int(letter.sum()) >= 8 and areas[letter].sum() / max(areas.sum(), 1) >= 0.6
 
 
 def drop_union_boxes(panels: List[Dict[str, Any]],
@@ -928,7 +952,7 @@ def _accept_proposals(img_bgr: np.ndarray, panels: List[Dict[str, Any]],
     added: List[Dict[str, Any]] = []
     for bbox in rough:
         bx = snap_box(gray, bbox)
-        if bx[2] * bx[3] < 0.01 * H * W:
+        if bx[2] * bx[3] < 0.01 * H * W or is_text_box(img_bgr, bx):
             continue
         existing = panels + added
         if any(calculate_iou(bx, p["bbox"]) > 0.3 for p in existing):

@@ -93,3 +93,15 @@ def test_scorer_on_perfect_and_reversed_prediction():
     assert (s["found"], s["false_positives"], s["order"], s["missed"]) == (8, 0, 1.0, [])
     s = score(TRUTH, list(reversed(TRUTH)))
     assert s["found"] == 8 and s["order"] == 0.0
+
+
+def test_caption_box_is_text_but_panels_are_not():
+    from panel_detector import is_text_box
+    page = np.full((1800, 1200, 3), (200, 230, 240), np.uint8)
+    cap = (100, 100, 500, 160)                       # caption: flat yellow box with lettering
+    cv2.rectangle(page, cap[:2], (cap[0] + cap[2], cap[1] + cap[3]), (120, 220, 250), -1)
+    for i, line in enumerate(("FOR IT WAS THE LAST", "TIME WE SAW THEM...")):
+        cv2.putText(page, line, (115, 150 + 50 * i), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 0), 2)
+    assert is_text_box(page, list(cap))
+    img = cv2.imread(str(DATA / "hard_page.jpg"))
+    assert not any(is_text_box(img, t["bbox"]) for t in TRUTH)   # real panels with balloons
