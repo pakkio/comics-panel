@@ -1,0 +1,74 @@
+[
+  {
+    "name": "1 faint-border wide",
+    "bbox": [
+      40,
+      40,
+      1120,
+      430
+    ]
+  },
+  {
+    "name": "2 inset overlapping",
+    "bbox": [
+      840,
+      330,
+      280,
+      230
+    ]
+  },
+  {
+    "name": "3 stagger L-top",
+    "bbox": [
+      40,
+      600,
+      540,
+      400
+    ]
+  },
+  {
+    "name": "4 stagger R-top",
+    "bbox": [
+      620,
+      600,
+      540,
+      260
+    ]
+  },
+  {
+    "name": "5 stagger L-bottom",
+    "bbox": [
+      40,
+      1040,
+      540,
+      290
+    ]
+  },
+  {
+    "name": "6 stagger R-bottom",
+    "bbox": [
+      620,
+      900,
+      540,
+      430
+    ]
+  },
+  {
+    "name": "7 diagonal dark",
+    "bbox": [
+      40,
+      1380,
+      720,
+      380
+    ]
+  },
+  {
+    "name": "8 diagonal borderless light",
+    "bbox": [
+      520,
+      1380,
+      640,
+      380
+    ]
+  }
+]

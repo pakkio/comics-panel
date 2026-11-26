@@ -5,13 +5,10 @@ import argparse
 import json
 import logging
 from pathlib import Path
-from typing import List, Dict, Tuple, Any
+from typing import List, Dict, Tuple, Any, Optional
 
 import cv2
 import numpy as np
-from skimage.feature import peak_local_max
-from skimage.segmentation import watershed
-from scipy import ndimage
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger('comic_panel_detector')
@@ -31,9 +28,13 @@ def detect_panels_improved(
         max_aspect_ratio: float = 3.0,
         enable_contour_method: bool = True,
         enable_watershed_method: bool = True,
-        enable_grid_fallback: bool = True,
+        enable_grid_fallback: bool = False,
+        enable_region_method: bool = True,
         debug: bool = False,
         debug_viz: bool = False,
+        reading_direction: str = "ltr",
+        run_all_methods: bool = False,
+        candidates_out: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Tuple[np.ndarray, List[Dict[str, Any]], Dict[str, np.ndarray]]:
     debug_images = {}
     img_bgr = cv2.imread(str(image_path))
@@ -52,6 +53,23 @@ def detect_panels_improved(
     debug_images["enhanced"] = enhanced.copy()
 
     all_panels = []
+    min_area = min_panel_area_ratio * w * h
+    max_area = max_panel_area_ratio * w * h
+    img_h, img_w = h, w
+
+    if enable_region_method:
+        logger.info("Metodo 0: Regioni (colore della carta + bordi annidati)...")
+        region_panels, region_debug = detect_panels_by_regions(
+            img_bgr, enhanced,
+            min_area_ratio=min_panel_area_ratio,
+            max_area_ratio=max_panel_area_ratio,
+            black_threshold=black_threshold,
+        )
+        debug_images.update(region_debug)
+        all_panels.extend(region_panels)
+        if candidates_out is not None:
+            candidates_out["region"] = list(region_panels)
+        logger.info(f"Rilevati {len(region_panels)} pannelli tramite regioni")
 
     if enable_contour_method:
         logger.info("Metodo 1: Rilevamento basato sui bordi...")
@@ -110,8 +128,6 @@ def detect_panels_improved(
         debug_images["all_contours"] = all_contours_img.copy()
 
         edge_panels = []
-        min_area = min_panel_area_ratio * w * h
-        max_area = max_panel_area_ratio * w * h
 
         for cnt in contours:
             area = cv2.contourArea(cnt)
@@ -137,6 +153,8 @@ def detect_panels_improved(
                         })
 
         all_panels.extend(edge_panels)
+        if candidates_out is not None:
+            candidates_out["contour"] = list(edge_panels)
         logger.info(f"Rilevati {len(edge_panels)} pannelli tramite contorni")
 
         contour_panels_img = img_bgr.copy()
@@ -155,7 +173,10 @@ def detect_panels_improved(
             )
         debug_images["contour_panels"] = contour_panels_img.copy()
 
-    if enable_watershed_method and len(all_panels) < 4:
+    # Fallbacks join the result only when the outline methods failed. With run_all_methods
+    # they still run, but only to feed candidates_out (e.g. the LLM box review pool).
+    use_watershed = _needs_fallback(all_panels, img_h, img_w)
+    if enable_watershed_method and (run_all_methods or use_watershed):
         logger.info("Metodo 2: Applicazione watershed...")
 
         if 'line_mask' in locals():
@@ -220,7 +241,10 @@ def detect_panels_improved(
                                 "aspect_ratio": float(aspect_ratio)
                             })
 
-        all_panels.extend(watershed_panels)
+        if use_watershed:
+            all_panels.extend(watershed_panels)
+        if candidates_out is not None:
+            candidates_out["watershed"] = list(watershed_panels)
         logger.info(f"Rilevati {len(watershed_panels)} pannelli tramite watershed")
 
         watershed_panels_img = img_bgr.copy()
@@ -239,7 +263,8 @@ def detect_panels_improved(
             )
         debug_images["watershed_panels"] = watershed_panels_img.copy()
 
-    if enable_grid_fallback and len(all_panels) < 4:
+    use_grid = _needs_fallback(all_panels, img_h, img_w)
+    if enable_grid_fallback and (run_all_methods or use_grid):
         logger.info("Metodo 3: Fallback a rilevamento griglia...")
 
         grid_panels = detect_panels_by_projection(
@@ -250,7 +275,10 @@ def detect_panels_improved(
             white_threshold=white_threshold
         )
 
-        all_panels.extend(grid_panels)
+        if use_grid:
+            all_panels.extend(grid_panels)
+        if candidates_out is not None:
+            candidates_out["grid"] = list(grid_panels)
         logger.info(f"Rilevati {len(grid_panels)} pannelli tramite griglia")
 
         grid_panels_img = img_bgr.copy()
@@ -269,12 +297,10 @@ def detect_panels_improved(
             )
         debug_images["grid_panels"] = grid_panels_img.copy()
 
-    final_panels = remove_overlapping_panels(all_panels)
+    final_panels = remove_overlapping_panels(drop_union_boxes(all_panels))
     logger.info(f"Pannelli finali dopo rimozione duplicati: {len(final_panels)}")
 
-    final_panels.sort(key=lambda p: panel_sort_key(p, row_threshold=0.4))
-
-    final_panels = improve_panel_order(final_panels, img_bgr.shape[0], img_bgr.shape[1])
+    final_panels = sort_panels(final_panels, img_h, img_w, reading_direction)
 
     final_panels_img = img_bgr.copy()
     for i, panel in enumerate(final_panels):
@@ -316,6 +342,248 @@ def detect_panels_improved(
             logger.info(f"Debug image saved: {debug_path}")
 
     return img_bgr, final_panels, debug_images
+
+
+def _needs_fallback(panels: List[Dict[str, Any]], img_h: int, img_w: int) -> bool:
+    """Run the watershed / grid fallbacks only when the outline methods clearly failed."""
+    unique = remove_overlapping_panels(panels)
+    if len(unique) >= 4:
+        return False
+    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    for p in unique:
+        x, y, bw, bh = p["bbox"]
+        mask[y:y + bh, x:x + bw] = 1
+    return mask.mean() < 0.5
+
+
+# --------------------------------------------------------------------------- #
+# Region method: panels are the non-paper areas of the page (handles faint or
+# missing borders), plus clean rectangles nested in the ink mask (inset panels).
+# --------------------------------------------------------------------------- #
+SPLASH_MAX_AREA = 0.95
+
+
+def _split_glued_regions(content: np.ndarray, min_area_ratio: float = 0.15,
+                         max_gutter_ratio: float = 0.06) -> np.ndarray:
+    """Cut big, ragged content regions along thin gutters that something (a balloon, a sound
+    effect, a figure breaking the frame) bridges. A gutter here is a short run of rows (or
+    columns) that are >= 85% paper across the region; long runs are white panel interiors."""
+    h, w = content.shape
+    out = content.copy()
+    contours, _ = cv2.findContours(content, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    max_run = max(3, int(min(h, w) * max_gutter_ratio))
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area_ratio * h * w:
+            continue
+        hull_area = max(cv2.contourArea(cv2.convexHull(cnt)), 1.0)
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if area / hull_area >= 0.92 and area / (bw * bh) >= 0.9:
+            continue  # already a clean shape
+        region = np.zeros_like(content)
+        cv2.drawContours(region, [cnt], -1, 255, -1)
+        sub = region[y:y + bh, x:x + bw] > 0
+        paper = (content[y:y + bh, x:x + bw] == 0) | ~sub
+        for axis, length in ((1, bh), (0, bw)):  # axis 1: rows, axis 0: columns
+            frac = paper.mean(axis=axis)
+            margin = int(length * 0.05)
+            is_gap = frac >= 0.85
+            i = margin
+            while i < length - margin:
+                if not is_gap[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < length - margin and is_gap[j]:
+                    j += 1
+                if j - i <= max_run:
+                    if axis == 1:
+                        out[y + i:y + j, x:x + bw] = 0
+                    else:
+                        out[y:y + bh, x + i:x + j] = 0
+                i = j
+    return out
+
+
+def _panel_shapes(mask, mode, img_h, img_w, min_area_ratio, max_area_ratio, method, min_solidity=0.7):
+    """Contours whose convex hull is a 4-6 sided polygon. Testing the hull (not the contour)
+    tolerates bites from balloons or art; solidity rejects L-shapes and unions.
+    Returns (panel, is_clean_rectangle, solidity) tuples."""
+    contours, _ = cv2.findContours(mask, mode, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    page = float(img_h * img_w)
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if not (min_area_ratio * page <= area <= SPLASH_MAX_AREA * page):
+            continue
+        hull = cv2.convexHull(cnt)
+        hull_area = max(cv2.contourArea(hull), 1.0)
+        approx = cv2.approxPolyDP(hull, 0.02 * cv2.arcLength(hull, True), True)
+        solidity = area / hull_area
+        # Above max_area_ratio only a clean, solid rectangle counts (a splash panel), never a
+        # ragged region made of several panels glued together.
+        if area > max_area_ratio * page and not (len(approx) == 4 and solidity >= 0.95):
+            continue
+        if 4 <= len(approx) <= 6 and solidity >= min_solidity:
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            out.append(({
+                "bbox": [int(x), int(y), int(bw), int(bh)],
+                "area": int(hull_area),
+                "method": method,
+                "area_ratio": float(area / (bw * bh)) if bw * bh else 0.0,
+                "aspect_ratio": float(bw / bh) if bh else 0.0,
+            }, len(approx) == 4 and solidity >= 0.95, solidity))
+    return out
+
+
+def _gutter_paper_colour(img_bgr: np.ndarray, tolerance: int = 30) -> Optional[np.ndarray]:
+    """Paper colour read from gutters: rows/columns that are one light colour almost end to end.
+    Works when art bleeds off the page edges but panels are still separated by gutters."""
+    h, w = img_bgr.shape[:2]
+    scale = min(1.0, 600.0 / max(h, w))
+    small = cv2.resize(img_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA).astype(np.int16)
+    found = []
+    for lines in (small, small.transpose(1, 0, 2)):  # rows, then columns
+        med = np.median(lines, axis=1)
+        uniform = (np.abs(lines - med[:, None, :]).max(axis=2) <= tolerance).mean(axis=1)
+        good = (uniform >= 0.9) & (med.mean(axis=1) >= 150)
+        # ignore the outermost lines: a plain margin is handled by the caller
+        good[:2] = good[-2:] = False
+        found.extend(med[good])
+    if len(found) < 3:
+        return None
+    return np.median(np.array(found), axis=0).astype(np.int16)
+
+
+def _paper_content_mask(img_bgr: np.ndarray, tolerance: int = 30) -> Optional[np.ndarray]:
+    """255 where the page differs from the paper colour. The paper colour comes from the page
+    margin, or, when art bleeds off the edges, from the gutters. Returns None when neither
+    looks like paper (true full-bleed artwork)."""
+    h, w = img_bgr.shape[:2]
+    m = max(4, int(min(h, w) * 0.02))
+    frame = np.concatenate([img_bgr[:m].reshape(-1, 3), img_bgr[-m:].reshape(-1, 3),
+                            img_bgr[:, :m].reshape(-1, 3), img_bgr[:, -m:].reshape(-1, 3)])
+    paper = np.median(frame, axis=0).astype(np.int16)
+    # Mostly paper-coloured margin => a page with gutters. A few art pixels reaching the edge
+    # (skewed scans, bleeds on one side) are fine; artwork all around is not.
+    if (np.abs(frame.astype(np.int16) - paper).max(axis=1) <= tolerance).mean() < 0.6:
+        paper = _gutter_paper_colour(img_bgr, tolerance)
+        if paper is None:
+            return None
+    # Kernels scale with the page so small scans don't close their (thin) gutters.
+    k_px = max(3, int(min(h, w) * 0.004)) | 1
+    blur = cv2.GaussianBlur(img_bgr, (k_px, k_px), 0).astype(np.int16)
+    content = (np.abs(blur - paper).max(axis=2) > tolerance).astype(np.uint8) * 255
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (k_px, k_px))
+    content = cv2.morphologyEx(content, cv2.MORPH_CLOSE, k, iterations=2)
+    return cv2.morphologyEx(content, cv2.MORPH_OPEN, k, iterations=1)
+
+
+def _crosses_gutter(rect, paper: np.ndarray) -> bool:
+    """A straight band of bare paper continues on opposite sides of the blob (a gutter)."""
+    x, y, w, h = rect
+    d = max(8, h // 4)
+
+    def band(strip, axis):
+        return bool(strip.size) and bool((strip.mean(axis=axis) > 0.95).any())
+
+    vertical = (band(paper[max(0, y - 2 * d):max(0, y - d), x:x + w], 0)
+                and band(paper[y + h + d:y + h + 2 * d, x:x + w], 0))
+    horizontal = (band(paper[y:y + h, max(0, x - 2 * d):max(0, x - d)], 1)
+                  and band(paper[y:y + h, x + w + d:x + w + 2 * d], 1))
+    return vertical or horizontal
+
+
+def _gutter_balloon_mask(gray: np.ndarray, paper: np.ndarray) -> np.ndarray:
+    """Speech balloons (white, rounded) that sit across a gutter and glue two panels together."""
+    h, w = gray.shape
+    white = (gray > 235).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(white, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    out = np.zeros_like(white)
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if not (0.001 * w * h <= area <= 0.05 * w * h):
+            continue
+        hull = cv2.convexHull(cnt)
+        rounded = len(cv2.approxPolyDP(hull, 0.02 * cv2.arcLength(hull, True), True)) > 6
+        if (rounded and area / max(cv2.contourArea(hull), 1.0) > 0.85
+                and _crosses_gutter(cv2.boundingRect(cnt), paper)):
+            cv2.drawContours(out, [hull], -1, 255, -1)
+    thick = max(3, int(min(h, w) * 0.01))
+    return cv2.dilate(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (thick, thick)))
+
+
+def _containment(inner: List[int], outer: List[int]) -> float:
+    ax, ay, aw, ah = inner
+    bx, by, bw, bh = outer
+    iw = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+    ih = max(0, min(ay + ah, by + bh) - max(ay, by))
+    return iw * ih / float(aw * ah) if aw * ah else 0.0
+
+
+def detect_panels_by_regions(
+        img_bgr: np.ndarray,
+        gray_enhanced: np.ndarray,
+        *,
+        min_area_ratio: float = 0.01,
+        max_area_ratio: float = 0.5,
+        black_threshold: int = 60,
+        paper_tolerance: int = 30,
+        open_ratio: float = 0.02,
+) -> Tuple[List[Dict[str, Any]], Dict[str, np.ndarray]]:
+    h, w = img_bgr.shape[:2]
+    debug: Dict[str, np.ndarray] = {}
+    found = []
+
+    content = _paper_content_mask(img_bgr, paper_tolerance)
+    if content is not None:
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        balloons = _gutter_balloon_mask(gray, content == 0)
+        content[balloons > 0] = 0
+        # Opening with a big rectangle breaks thin bridges but leaves rectangles intact.
+        big = max(5, int(min(h, w) * open_ratio))
+        content = cv2.morphologyEx(content, cv2.MORPH_OPEN,
+                                   cv2.getStructuringElement(cv2.MORPH_RECT, (big, big)))
+        content = _split_glued_regions(content)
+        debug["region_content"] = content.copy()
+        found += _panel_shapes(content, cv2.RETR_EXTERNAL, h, w, min_area_ratio, max_area_ratio, "paper")
+    else:
+        logger.debug("Margine non uniforme (pagina al vivo): salto la maschera carta")
+
+    _, ink = cv2.threshold(gray_enhanced, black_threshold, 255, cv2.THRESH_BINARY_INV)
+    # From the ink mask keep clean rectangles only (inset panels); its other shapes are art.
+    found += [s for s in _panel_shapes(ink, cv2.RETR_TREE, h, w, min_area_ratio, max_area_ratio, "ink")
+              if s[1]]
+
+    # A splash-sized box holding two or more other candidates is a frame around several panels.
+    page = float(h * w)
+    found = [f for f in found if f[0]["bbox"][2] * f[0]["bbox"][3] <= max_area_ratio * page or sum(
+        1 for g in found if g is not f and _containment(g[0]["bbox"], f[0]["bbox"]) > 0.8) < 2]
+
+    # A box lying inside a bigger, solid box must itself be a clean rectangle (an inset), not
+    # art. A low-solidity container is several panels glued together: don't let it veto them.
+    panels = [p for p, is_rect, _ in found if is_rect or not any(
+        q is not p and q_solidity >= 0.9 and q["area"] > p["area"]
+        and _containment(p["bbox"], q["bbox"]) > 0.9
+        for q, _, q_solidity in found)]
+    return panels, debug
+
+
+def drop_union_boxes(panels: List[Dict[str, Any]],
+                     trusted=("paper", "ink", "contour")) -> List[Dict[str, Any]]:
+    """Drop a box that is mostly made of two or more smaller, trusted, separate panels
+    (e.g. two panels glued by a balloon). Fallback methods (grid/watershed) can't veto."""
+    keep = []
+    for p in panels:
+        _, _, pw, ph = p["bbox"]
+        inside = [q for q in panels if q is not p and q.get("method") in trusted
+                  and q["area"] < p["area"] and _containment(q["bbox"], p["bbox"]) > 0.8]
+        parts = remove_overlapping_panels(inside, overlap_threshold=0.3)
+        covered = sum(q["bbox"][2] * q["bbox"][3] for q in parts)
+        if len(parts) >= 2 and covered >= 0.6 * pw * ph:
+            continue
+        keep.append(p)
+    return keep
 
 
 def detect_panels_by_projection(
@@ -407,6 +675,17 @@ def detect_panels_by_projection(
     return panels
 
 
+def sort_panels(
+        panels: List[Dict[str, Any]], img_height: int, img_width: int, reading_direction: str = "ltr"
+) -> List[Dict[str, Any]]:
+    """Classical reading-order sort: tiers top to bottom, then left/right within a tier."""
+    # Top edge first: improve_panel_order groups consecutive panels into tiers, so input must be
+    # in vertical order. (panel_sort_key scales rows by each panel's own height, which lets tall
+    # panels jump ahead of shorter ones above them.)
+    ordered = sorted(panels, key=lambda p: (p["bbox"][1], p["bbox"][0]))
+    return improve_panel_order(ordered, img_height, img_width, reading_direction)
+
+
 def panel_sort_key(panel: Dict[str, Any], row_threshold: float = 0.3) -> Tuple[int, int]:
     x, y, w, h = panel["bbox"]
 
@@ -417,7 +696,9 @@ def panel_sort_key(panel: Dict[str, Any], row_threshold: float = 0.3) -> Tuple[i
     return (row, x)
 
 
-def improve_panel_order(panels: List[Dict[str, Any]], img_height: int, img_width: int) -> List[Dict[str, Any]]:
+def improve_panel_order(
+        panels: List[Dict[str, Any]], img_height: int, img_width: int, reading_direction: str = "ltr"
+) -> List[Dict[str, Any]]:
     if not panels:
         return []
 
@@ -461,7 +742,10 @@ def improve_panel_order(panels: List[Dict[str, Any]], img_height: int, img_width
         rows.append(current_row)
 
     for row in rows:
-        row.sort(key=lambda p: p["x1"])
+        if reading_direction == "rtl":
+            row.sort(key=lambda p: -p["x2"])
+        else:
+            row.sort(key=lambda p: p["x1"])
 
     ordered_panels = []
     for row in rows:
@@ -571,6 +855,154 @@ def _export_crops(img_bgr, panels, stem, out_dir, fmt, pad_ratio=0.05):
             cv2.imwrite(str(filepath), crop, [cv2.IMWRITE_PNG_COMPRESSION, 3])
 
 
+LLM_TUNABLE = {
+    # suggestion key -> argparse dest
+    "edge_method": "edge_method",
+    "black_threshold": "black_threshold",
+    "white_threshold": "white_threshold",
+    "min_area_ratio": "min_area_ratio",
+    "max_area_ratio": "max_area_ratio",
+    "reading_direction": "reading_direction",
+}
+
+
+def _apply_llm_params(client, parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Fill in detector settings from the model, keeping any value the user set explicitly."""
+    import llm_assist
+
+    img = cv2.imread(str(args.image))
+    if img is None:
+        return
+    try:
+        suggested = llm_assist.suggest_params(client, img)
+    except llm_assist.LLMError as exc:
+        logger.warning(f"LLM parameter suggestion failed, using defaults: {exc}")
+        return
+    applied = {}
+    for key, dest in LLM_TUNABLE.items():
+        if key in suggested and getattr(args, dest) == parser.get_default(dest):
+            setattr(args, dest, suggested[key])
+            applied[key] = suggested[key]
+    logger.info(f"LLM settings: {applied or 'none applied'} ({suggested.get('reason', '')})")
+
+
+def snap_box(gray: np.ndarray, bbox: List[int], search_ratio: float = 0.04) -> List[int]:
+    """Move each edge of a rough box to the strongest straight line nearby (a panel border or
+    the edge of a gutter). An edge with no clear line nearby stays where it was."""
+    h, w = gray.shape
+    x, y, bw, bh = bbox
+    edges = {"left": x, "right": x + bw, "top": y, "bottom": y + bh}
+    s = max(4, int(min(h, w) * search_ratio))
+    blur = cv2.GaussianBlur(gray, (5, 5), 0).astype(np.float32)
+    gx = np.abs(cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3))
+    y0, y1 = max(0, y), min(h, y + bh)
+    x0, x1 = max(0, x), min(w, x + bw)
+    for name in edges:
+        pos = edges[name]
+        lo, hi = max(0, pos - s), min((w if name in ("left", "right") else h) - 1, pos + s)
+        if hi - lo < 3:
+            continue
+        if name in ("left", "right"):
+            # fraction of the edge's length where the gradient is strong: long straight lines win
+            prof = (gx[y0:y1, lo:hi + 1] > 40).mean(axis=0)
+        else:
+            prof = (gy[lo:hi + 1, x0:x1] > 40).mean(axis=1)
+        peak = float(prof.max())
+        if peak >= 0.5 and peak >= 2 * float(np.median(prof)):
+            # among the strong lines (a gutter has two: one per neighbouring panel), take the
+            # one nearest the rough edge
+            strong = np.flatnonzero(prof >= 0.8 * peak) + lo
+            edges[name] = int(strong[np.argmin(np.abs(strong - pos))])
+    left, right = sorted((edges["left"], edges["right"]))
+    top, bottom = sorted((edges["top"], edges["bottom"]))
+    return [int(left), int(top), int(right - left), int(bottom - top)]
+
+
+def _accept_proposals(img_bgr: np.ndarray, panels: List[Dict[str, Any]],
+                      rough: List[List[int]]) -> List[Dict[str, Any]]:
+    """Snap model-proposed boxes and keep those that add a new panel without swallowing or
+    duplicating one already found."""
+    H, W = img_bgr.shape[:2]
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    added: List[Dict[str, Any]] = []
+    for bbox in rough:
+        bx = snap_box(gray, bbox)
+        if bx[2] * bx[3] < 0.01 * H * W:
+            continue
+        existing = panels + added
+        if any(calculate_iou(bx, p["bbox"]) > 0.3 for p in existing):
+            continue
+        if sum(_containment(p["bbox"], bx) > 0.8 for p in existing) >= 1 and bx[2] * bx[3] > 0.3 * H * W:
+            continue  # a big box around panels we already have
+        added.append({"bbox": bx, "area": int(bx[2] * bx[3]), "method": "llm",
+                      "aspect_ratio": float(bx[2] / bx[3]) if bx[3] else 0.0})
+    return added
+
+
+def _llm_verify(client, img_bgr, panels, candidates, args) -> List[Dict[str, Any]]:
+    """Ask the model only where the classical result looks doubtful."""
+    import llm_assist
+
+    H, W = img_bgr.shape[:2]
+    # Count/coverage checks, plus boxes from the reliable outline methods that the final
+    # result neither contains nor explains as a union of final panels. (Fallback methods are
+    # ignored here: --llm-verify forces them to run and they always disagree.)
+    detect_reasons = llm_assist.detection_doubts(panels, {}, img_bgr.shape)
+    unexplained = [
+        c for name in ("region", "contour") for c in candidates.get(name, [])
+        if not any(calculate_iou(c["bbox"], p["bbox"]) >= 0.6 for p in panels)
+        and c in drop_union_boxes(panels + [c])
+    ]
+    if unexplained:
+        detect_reasons.append(f"{len(unexplained)} detector box(es) not explained by the result")
+    if detect_reasons or args.llm_always:
+        logger.info(f"Checking detection with LLM: {', '.join(detect_reasons) or 'forced'}")
+        # Pool every box any method produced and let the model keep/drop each one.
+        pool = llm_assist.candidate_pool([panels, *candidates.values()])
+        missing: Optional[int] = None
+        try:
+            keep, missing = llm_assist.review_boxes(client, img_bgr, pool)
+            if pool:
+                kept = remove_overlapping_panels([pool[i] for i in keep])
+                panels = sort_panels(kept, H, W, args.reading_direction)
+        except llm_assist.LLMError as exc:
+            logger.warning(f"LLM detection check failed, keeping classical result: {exc}")
+
+        # Panels no detector drew a box for: ask the model where they are, snap to real borders.
+        still_doubtful = llm_assist.detection_doubts(panels, {}, img_bgr.shape)
+        if (missing or 0) > 0 or (missing is None and still_doubtful):
+            try:
+                rough = llm_assist.propose_missing(client, img_bgr, panels)
+                added = _accept_proposals(img_bgr, panels, rough)
+                if added:
+                    logger.info(f"Added {len(added)} panel(s) proposed by the LLM")
+                    panels = sort_panels(panels + added, H, W, args.reading_direction)
+            except llm_assist.LLMError as exc:
+                logger.warning(f"LLM proposal of missing panels failed: {exc}")
+
+    order_reasons = llm_assist.order_doubts(panels, args.reading_direction)
+    if order_reasons or args.llm_always:
+        logger.info(f"Checking reading order with LLM: {', '.join(order_reasons) or 'forced'}")
+        try:
+            panels = llm_assist.order_panels(client, img_bgr, panels, args.reading_direction)
+        except llm_assist.LLMError as exc:
+            logger.warning(f"LLM reading order failed, keeping classical order: {exc}")
+    return panels
+
+
+def _llm_describe(client, img_bgr, panels, pad_ratio) -> None:
+    import llm_assist
+
+    H, W = img_bgr.shape[:2]
+    for idx, p in enumerate(panels, 1):
+        x, y, w, h = _pad_bbox(p["bbox"], pad_ratio, W, H)
+        try:
+            p.update(llm_assist.describe_panel(client, img_bgr[y:y + h, x:x + w]))
+        except llm_assist.LLMError as exc:
+            logger.warning(f"LLM description of panel {idx} failed: {exc}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Rileva e estrai pannelli di fumetti con metodi avanzati"
@@ -612,8 +1044,11 @@ def main() -> None:
                         help="Disattiva rilevamento basato su contorni")
     parser.add_argument("--no-watershed", dest="enable_watershed", action="store_false",
                         help="Disattiva rilevamento basato su watershed")
-    parser.add_argument("--no-grid", dest="enable_grid", action="store_false",
-                        help="Disattiva fallback a rilevamento griglia")
+    parser.add_argument("--no-region", dest="enable_region", action="store_false",
+                        help="Disattiva rilevamento per regioni (colore carta / riquadri annidati)")
+    parser.add_argument("--grid", dest="enable_grid", action="store_true",
+                        help="Attiva il fallback a griglia (spento di default: su pagine reali "
+                             "produce quasi solo riquadri sbagliati)")
 
     parser.add_argument("--debug", action="store_true", help="Salva immagini di debug")
     parser.add_argument("--debug-viz", action="store_true", help="Mostra immagini di debug a schermo")
@@ -623,8 +1058,26 @@ def main() -> None:
     parser.add_argument("--morph-iterations", type=int, default=2,
                         help="Numero di iterazioni di dilatazione/chiusura")
     parser.add_argument("--pad", type=float, default=0.05,
-                        help="Extra padding ratio added to each side of a panel (default 0.05 = 5%)")
+                        help="Extra padding ratio added to each side of a panel (default 0.05 = 5%%)")
+    parser.add_argument("--reading-direction", choices=["ltr", "rtl"], default="ltr",
+                        help="Reading order: ltr (western, default) or rtl (manga)")
 
+    llm = parser.add_argument_group(
+        "LLM assist (optional, via OpenRouter; needs OPENROUTER_API_KEY)")
+    llm.add_argument("--llm-suggest", action="store_true",
+                     help="Ask the model to pick edge method / thresholds (flags you set explicitly win)")
+    llm.add_argument("--llm-verify", action="store_true",
+                     help="On doubtful pages, let the model choose between detector results and fix reading order")
+    llm.add_argument("--llm-describe", action="store_true",
+                     help="OCR lettering and caption each panel (stored in the JSON output)")
+    llm.add_argument("--llm-always", action="store_true",
+                     help="With --llm-verify, ask even when the page looks fine")
+    llm.add_argument("--llm-model", default=None,
+                     help="OpenRouter model id, or a comma-separated list where later models are "
+                          "fallbacks (default: $OPENROUTER_MODEL, else free Nemotron VL "
+                          "falling back to qwen3.7-flash)")
+    llm.add_argument("--llm-cache", type=Path, default=None,
+                     help="Cache directory for model replies (default: <output>/.llm_cache)")
 
     args = parser.parse_args()
 
@@ -633,7 +1086,19 @@ def main() -> None:
 
     args.output.mkdir(parents=True, exist_ok=True)
 
+    client = None
+    if args.llm_suggest or args.llm_verify or args.llm_describe:
+        import llm_assist
+        client = llm_assist.LLMClient.from_env(
+            model=args.llm_model, cache_dir=args.llm_cache or args.output / ".llm_cache")
+        if client is None:
+            logger.warning("OPENROUTER_API_KEY not set: LLM options ignored, using classical detection only")
+
     try:
+        if client and args.llm_suggest:
+            _apply_llm_params(client, parser, args)
+
+        candidates: Dict[str, List[Dict[str, Any]]] = {}
         img_bgr, panels, _ = detect_panels_improved(
             args.image,
             args.output,
@@ -647,9 +1112,22 @@ def main() -> None:
             enable_contour_method=args.enable_contour,
             enable_watershed_method=args.enable_watershed,
             enable_grid_fallback=args.enable_grid,
+            enable_region_method=args.enable_region,
             debug=args.debug,
             debug_viz=args.debug_viz,
+            reading_direction=args.reading_direction,
+            run_all_methods=bool(client and args.llm_verify),
+            candidates_out=candidates,
         )
+
+        if client and args.llm_verify:
+            panels = _llm_verify(client, img_bgr, panels, candidates, args)
+
+        if client and args.llm_describe and panels:
+            _llm_describe(client, img_bgr, panels, args.pad)
+
+        if client:
+            logger.info(client.summary())
 
         annotated = draw_panels(img_bgr, panels)
         ann_path = args.output / f"{args.image.stem}_annotated.jpg"
