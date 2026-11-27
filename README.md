@@ -110,6 +110,7 @@ python panel_detector.py page.jpg -o output/ --json --llm-verify
 | Flag | What the model does | When it is called |
 |------|---------------------|-------------------|
 | `--llm-verify` | Reviews every box any method produced and keeps the ones that cover exactly one panel; if panels still have no box, the model gives rough positions and OpenCV snaps each edge to the nearest border; then fixes reading order | Only on doubtful pages: a detector box the result doesn't explain, 0–1 or >30 panels, <50 % page coverage, staggered tiers, or `rtl` |
+| `--llm-page-type` | Says whether the page has panels at all: `comic`, `cover`, `ad`, `text`, `illustration` or `other`. Anything but `comic` gets no panels, and `--llm-verify` / `--llm-describe` are skipped for it | Once per page, on a 512 px thumbnail (~$0.0001 with qwen) |
 | `--llm-always` | Same as above, on every page | Always (with `--llm-verify`) |
 | `--llm-suggest` | Picks `--edge-method`, thresholds, area ratios and reading direction from a thumbnail | Once per page; flags you pass explicitly are never overridden |
 | `--llm-describe` | Transcribes lettering (speech / caption / sfx) and writes alt text for each panel, stored as `text` and `description` in the JSON | Once per panel |
@@ -144,6 +145,21 @@ contour detector is better. Any image-capable model on OpenRouter works; compare
 
 ---
 
+## Non-panel pages
+
+Comic files also contain covers, ads, letters pages, text stories and pin-ups. Boxing those as
+panels is noise, so every page goes through a free check first: a page whose ink is almost all
+letter-sized blobs is a **text** page (prose, letters, editorials) and reports no panels. On
+the real-comics test set this caught every prose page and no comic page (comic pages had at
+most 26 % of their ink in letters; prose pages 44-75 %).
+
+Covers, ads and illustrations can't be told apart from pixels alone. `--llm-page-type` asks the
+model; on 112 real pages it matched every page that could be verified by eye (all ads, prose
+pages, the cover, title pages and a MAD Fold-In) for about $0.01 in total. The result is
+written to `<page>_page.json` as `{"page_type": ..., "source": "classical" | "llm"}`.
+
+---
+
 ## Benchmark page
 
 `data/hard_page.jpg` is a synthetic page built to break the heuristics: a faint grey border,
@@ -175,6 +191,7 @@ output/
 ├── page_panel_01.jpg       # cropped panel (padding applied)
 ├── page_panel_02.jpg
 ├── page_panels.json        # metadata (bbox, area, method, etc.)
+├── page_page.json          # page type, when it isn't a plain comic page or was classified (with --json)
 └── ...
 ```
 

@@ -592,6 +592,29 @@ def order_panels(
     return [panels[i - 1] for i in order]
 
 
+PAGE_TYPES = ("comic", "cover", "ad", "text", "illustration", "other")
+
+
+def classify_page(client: LLMClient, img: np.ndarray) -> Tuple[str, str]:
+    """Is this a page of panels at all? Returns (page_type, reason); page_type in PAGE_TYPES."""
+    prompt = (
+        "Classify this page from a digitised comic book.\n"
+        "- comic: story page made of panels, including splash pages and pages with a single big "
+        "panel that continue the story\n"
+        "- cover: front or back cover (title logo, price, barcode, issue number)\n"
+        "- ad: advertisement, mail-order or classified-ads page, even if drawn like a comic\n"
+        "- text: mostly prose, letters page, editorial, text story (a small illustration is fine)\n"
+        "- illustration: single pin-up, poster, title art or chapter opener with no panel sequence\n"
+        "- other: puzzle, maze, credits, table of contents, blank or anything else\n"
+        'Reply as JSON: {"page_type": one of ' + str(list(PAGE_TYPES)) + ', "reason": "short"}'
+    )
+    data = client.ask_json(prompt, [img], max_side=512, max_tokens=150)
+    ptype = str(data.get("page_type", "")).strip().lower() if isinstance(data, dict) else ""
+    if ptype not in PAGE_TYPES:
+        raise LLMError(f"Unknown page type: {data!r}")
+    return ptype, str(data.get("reason", ""))[:200]
+
+
 def describe_panel(client: LLMClient, crop: np.ndarray) -> Dict[str, Any]:
     prompt = (
         "This is one comic panel. Transcribe all lettering (speech balloons, captions, sound "

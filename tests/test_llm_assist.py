@@ -267,3 +267,11 @@ def test_verify_adds_proposed_panels_when_model_reports_missing():
     out = panel_detector._llm_verify(client, page, found, {"region": found}, _args())
     assert len(out) == 3 and [p["method"] for p in out] == ["contour", "llm", "llm"]
     assert abs(out[1]["bbox"][1] - 320) <= 6 and abs(out[2]["bbox"][1] + out[2]["bbox"][3] - 880) <= 6
+
+
+def test_classify_page_validates_type():
+    client, sent = fake_client([{"page_type": "Ad", "reason": "mail-order page"}, {"page_type": "poster"}])
+    assert llm_assist.classify_page(client, PAGE) == ("ad", "mail-order page")
+    assert sent[0]["max_tokens"] >= 150
+    with pytest.raises(llm_assist.LLMError):
+        llm_assist.classify_page(client, PAGE)

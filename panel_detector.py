@@ -593,6 +593,30 @@ def is_text_box(img_bgr: np.ndarray, bbox: List[int]) -> bool:
     return int(letter.sum()) >= 8 and areas[letter].sum() / max(areas.sum(), 1) >= 0.6
 
 
+def classify_page_classical(img_bgr: np.ndarray) -> Optional[str]:
+    """Free page-type check: "text" for prose / letters / text-story pages, where nearly all ink
+    is letter-sized blobs. Returns None when it can't tell (the caller treats that as a comic
+    page). Covers, ads and illustrations need --llm-page-type."""
+    h, w = img_bgr.shape[:2]
+    scale = min(1.0, 1600.0 / h)
+    img = cv2.resize(img_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA) if scale < 1 else img_bgr
+    H = img.shape[0]
+    dark = (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) < 100).astype(np.uint8)
+    n, _, st, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    if n <= 1:
+        return None
+    hs, ws, areas = st[1:, cv2.CC_STAT_HEIGHT], st[1:, cv2.CC_STAT_WIDTH], st[1:, cv2.CC_STAT_AREA]
+    letter = (hs >= 0.004 * H) & (hs <= 0.03 * H) & (ws <= 0.03 * H)
+    letter_ink = areas[letter].sum() / max(areas.sum(), 1)
+    if int(letter.sum()) >= TEXT_PAGE_MIN_LETTERS and letter_ink >= TEXT_PAGE_MIN_LETTER_INK:
+        return "text"
+    return None
+
+
+TEXT_PAGE_MIN_LETTERS = 2000          # prose pages measured 2.7k-3.6k; comic pages up to 2.3k
+TEXT_PAGE_MIN_LETTER_INK = 0.4      # prose 0.44-0.75; comic pages at most 0.26
+
+
 def drop_union_boxes(panels: List[Dict[str, Any]],
                      trusted=("paper", "ink", "contour")) -> List[Dict[str, Any]]:
     """Drop a box that is mostly made of two or more smaller, trusted, separate panels
@@ -1094,6 +1118,9 @@ def main() -> None:
                      help="On doubtful pages, let the model choose between detector results and fix reading order")
     llm.add_argument("--llm-describe", action="store_true",
                      help="OCR lettering and caption each panel (stored in the JSON output)")
+    llm.add_argument("--llm-page-type", action="store_true",
+                     help="Ask the model whether the page has panels at all (cover, ad, text, "
+                          "illustration, other -> no panels). One cheap call per page.")
     llm.add_argument("--llm-always", action="store_true",
                      help="With --llm-verify, ask even when the page looks fine")
     llm.add_argument("--llm-model", default=None,
@@ -1111,7 +1138,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
 
     client = None
-    if args.llm_suggest or args.llm_verify or args.llm_describe:
+    if args.llm_suggest or args.llm_verify or args.llm_describe or args.llm_page_type:
         import llm_assist
         client = llm_assist.LLMClient.from_env(
             model=args.llm_model, cache_dir=args.llm_cache or args.output / ".llm_cache")
@@ -1144,7 +1171,21 @@ def main() -> None:
             candidates_out=candidates,
         )
 
-        if client and args.llm_verify:
+        # Is this a page of panels at all? Free text-page check first, then (optionally) the model.
+        page_type, page_source = classify_page_classical(img_bgr), "classical"
+        if page_type is None and client and args.llm_page_type:
+            import llm_assist
+            try:
+                page_type, reason = llm_assist.classify_page(client, img_bgr)
+                page_source = "llm"
+                logger.info(f"LLM page type: {page_type} ({reason})")
+            except llm_assist.LLMError as exc:
+                logger.warning(f"LLM page-type check failed, assuming a comic page: {exc}")
+        if page_type not in (None, "comic"):
+            logger.info(f"Not a panel page ({page_type}, {page_source}): no panels reported")
+            panels = []
+
+        if client and args.llm_verify and page_type in (None, "comic"):
             panels = _llm_verify(client, img_bgr, panels, candidates, args)
 
         if client and args.llm_describe and panels:
@@ -1170,6 +1211,10 @@ def main() -> None:
             with open(json_path, "w", encoding="utf-8") as fp:
                 json.dump(panels, fp, indent=2)
             logger.info(f"Metadati JSON scritti in {json_path}")
+            if page_type is not None:
+                page_path = args.output / f"{args.image.stem}_page.json"
+                with open(page_path, "w", encoding="utf-8") as fp:
+                    json.dump({"page_type": page_type, "source": page_source}, fp, indent=2)
 
     except Exception as e:
         logger.error(f"Errore durante l'elaborazione: {str(e)}")

@@ -105,3 +105,16 @@ def test_caption_box_is_text_but_panels_are_not():
     assert is_text_box(page, list(cap))
     img = cv2.imread(str(DATA / "hard_page.jpg"))
     assert not any(is_text_box(img, t["bbox"]) for t in TRUTH)   # real panels with balloons
+
+
+def test_classical_page_type_flags_prose_but_not_comic_pages():
+    from panel_detector import classify_page_classical
+    prose = np.full((1800, 1200, 3), 250, np.uint8)
+    # a dense text-story page, like the pulp prose pages in 1950s comics
+    line = "the old trapper walked slowly along the river bank, listening to the wind in the pines. "
+    for i in range(1720 // 26):
+        cv2.putText(prose, (line * 2)[i % 9:i % 9 + 80], (30, 50 + 26 * i),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (20, 20, 20), 2, cv2.LINE_AA)
+    assert classify_page_classical(prose) == "text"
+    assert classify_page_classical(cv2.imread(str(DATA / "hard_page.jpg"))) is None
+    assert classify_page_classical(cv2.imread(str(DATA / "simple_page.jpg"))) is None
